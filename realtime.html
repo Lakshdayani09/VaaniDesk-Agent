@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VaaniDesk Live</title>
+<style>
+  :root { --ink:#e8f1ee; --mute:#93aca3; --bg:#0d1714; --card:#152420; --line:#27403a; --accent:#2fbf93; --stop:#e2645a; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:16px/1.5 system-ui, "Nirmala UI", sans-serif; background:var(--bg); color:var(--ink); }
+  header, main { max-width:1040px; margin:0 auto; padding:20px; }
+  h1 { margin:0; font-size:26px; color:var(--accent); }
+  h2 { margin:0 0 12px; font-size:16px; }
+  main { display:grid; grid-template-columns:3fr 2fr; gap:20px; padding-top:0; }
+  @media (max-width:760px) { main { grid-template-columns:1fr; } }
+  section { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:18px; }
+  #orb { width:110px; height:110px; margin:8px auto; border-radius:50%; background:var(--line); transition:transform .08s, background .2s; }
+  .listening #orb, .hearing #orb { background:var(--accent); }
+  .thinking #orb { background:#d9a441; }
+  .speaking #orb { background:#5b8def; }
+  #state { text-align:center; margin:0 0 12px; color:var(--mute); min-height:24px; }
+  #chat { height:300px; overflow-y:auto; display:flex; flex-direction:column; gap:10px; }
+  .msg { max-width:85%; padding:9px 14px; border-radius:14px; background:#1f332d; align-self:flex-start; }
+  .msg.you { align-self:flex-end; background:var(--accent); color:#06211a; }
+  .controls { display:flex; flex-wrap:wrap; gap:10px; margin-top:14px; }
+  button, select { font:inherit; border:1px solid var(--line); border-radius:999px; padding:10px 18px; background:transparent; color:var(--ink); }
+  select option { color:#000; }
+  button { cursor:pointer; }
+  #call { flex:1; background:var(--accent); border:0; color:#06211a; font-weight:600; }
+  #call.on { background:var(--stop); }
+  label { display:block; margin-top:10px; font-size:13px; color:var(--mute); }
+  input[type=range] { width:100%; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { text-align:left; padding:7px 5px; border-bottom:1px solid var(--line); vertical-align:top; }
+  #stats { font-size:13px; color:var(--mute); }
+</style>
+</head>
+<body>
+<header><h1>VaaniDesk Live</h1><div>Hands-free clinic receptionist. English or Hindi. Use earphones.</div></header>
+<main>
+  <section id="phone">
+    <div id="orb"></div>
+    <p id="state" role="status">Press "Start call".</p>
+    <div id="chat" aria-live="polite"></div>
+    <div class="controls">
+      <button id="call">Start call</button>
+      <button id="reset">Clear</button>
+      <select id="mic" aria-label="Microphone"><option value="">Default mic</option></select>
+    </div>
+    <label for="sens">Noise threshold (move right if noise triggers it, left if it misses you)</label>
+    <input id="sens" type="range" min="5" max="80" value="15">
+  </section>
+  <section>
+    <h2>Appointments</h2>
+    <table><thead><tr><th>Name</th><th>Phone</th><th>When</th></tr></thead><tbody id="rows"></tbody></table>
+    <h2 style="margin-top:20px">Speed</h2>
+    <div id="stats">No turns yet.</div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const RATE = 16000, FRAME = 512;          // one frame is 32 ms
+let ctx, stream, state = "idle", floor = 0.005;
+let preroll = [], speech = [], loud = 0, quiet = 0, voiced = 0;
+let queue = [], player = null, request = null, serverDone = true, endedAt = 0;
+const delays = [];
+
+function setState(next, label) {
+  state = next;
+  $("phone").className = next;
+  $("state").textContent = label;
+}
+const listen = () => setState("listening", "Listening. Just speak.");
+
+function say(text, who) {
+  const div = document.createElement("div");
+  div.className = "msg " + who;
+  div.textContent = text;
+  $("chat").append(div);
+  $("chat").scrollTop = $("chat").scrollHeight;
+}
+
+async function loadAppointments() {
+  const list = await (await fetch("/api/appointments")).json();
+  $("rows").replaceChildren(...list.map(a => {
+    const tr = document.createElement("tr");
+    for (const value of [a.name, a.phone, a.day + " " + a.time]) {
+      const td = document.createElement("td"); td.textContent = value; tr.append(td);
+    }
+    return tr;
+  }));
+}
+
+// Voice activity detection: decide from the loudness when speech starts and ends.
+function onFrame(frame) {
+  if (state === "idle") return;
+  const level = Math.sqrt(frame.reduce((sum, v) => sum + v * v, 0) / frame.length);
+  $("orb").style.transform = `scale(${1 + Math.min(level * 4, 0.35)})`;
+  if (state === "thinking") return;
+  const base = Math.max($("sens").value / 1000, floor * 3);
+  const speaking = state === "speaking";
+  const isVoice = level > (speaking ? base * 2 : base);  // harder to interrupt
+
+  if (state === "hearing") {
+    speech.push(frame);
+    if (isVoice) { quiet = 0; voiced++; } else quiet++;
+    if (quiet > 28 || speech.length > 620) finish();      // 0.9 s silence or 20 s
+    return;
+  }
+  preroll.push(frame);
+  if (preroll.length > 14) preroll.shift();               // keep the first syllable
+  loud = isVoice ? loud + 1 : 0;
+  if (!isVoice && !speaking) floor = floor * 0.95 + level * 0.05;
+  if (loud >= (speaking ? 8 : 4)) {
+    if (speaking || !serverDone) interrupt();
+    speech = preroll; preroll = []; voiced = loud; quiet = 0; loud = 0;
+    setState("hearing", "I can hear you...");
+  }
+}
+
+function finish() {
+  const frames = speech; speech = [];
+  if (voiced < 8) return listen();                        // a click or cough
+  endedAt = performance.now();
+  send(toWav(frames));
+}
+
+function toWav(frames) {
+  const samples = frames.flatMap(f => Array.from(f));
+  const view = new DataView(new ArrayBuffer(44 + samples.length * 2));
+  const text = (at, s) => [...s].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)));
+  text(0, "RIFF"); view.setUint32(4, 36 + samples.length * 2, true); text(8, "WAVEfmt ");
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, RATE, true); view.setUint32(28, RATE * 2, true);
+  view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  text(36, "data"); view.setUint32(40, samples.length * 2, true);
+  samples.forEach((v, i) => view.setInt16(44 + i * 2, Math.max(-1, Math.min(1, v)) * 32767, true));
+  return view.buffer;
+}
+
+function interrupt() {
+  if (request) request.abort();
+  queue = [];
+  if (player) { player.onended = null; player.pause(); player = null; }
+  serverDone = true;
+}
+
+function playNext() {
+  if (player || state === "idle") return;
+  if (!queue.length) { if (serverDone && state === "speaking") listen(); return; }
+  if (state === "hearing") return;
+  player = new Audio("data:audio/mpeg;base64," + queue.shift());
+  player.onended = () => { player = null; playNext(); };
+  setState("speaking", "Speaking. Talk to interrupt.");
+  if (endedAt) { delays.push((performance.now() - endedAt) / 1000); endedAt = 0; }
+  player.play().catch(() => { player = null; listen(); });
+}
+
+async function send(wav) {
+  const mine = request = new AbortController();
+  serverDone = false;
+  setState("thinking", "Thinking...");
+  try {
+    const res = await fetch("/api/stream", { method: "POST",
+      headers: { "Content-Type": "audio/wav" }, body: wav, signal: mine.signal });
+    if (!res.ok) throw new Error("Server said " + res.status);
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const lines = (buffer + value).split("\n");
+      buffer = lines.pop();
+      for (const line of lines) handle(JSON.parse(line));
+    }
+  } catch (error) {
+    if (error.name !== "AbortError") say("Error: " + error.message, "agent");
+  }
+  if (mine !== request) return;                           // a newer turn took over
+  serverDone = true;
+  if (state === "thinking") listen(); else playNext();
+  loadAppointments();
+}
+
+function handle(event) {
+  if (event.type === "you") say(event.text, "you");
+  if (event.type === "agent") { say(event.text, "agent"); loadAppointments(); }
+  if (event.type === "audio") { queue.push(event.data); playNext(); }
+  if (event.type === "error") say("Error: " + event.text, "agent");
+  if (event.type === "done") {
+    const steps = Object.entries(event.timings).map(([k, v]) => `${k} ${v.toFixed(2)}s`).join(" | ");
+    const average = delays.reduce((a, b) => a + b, 0) / (delays.length || 1);
+    $("stats").textContent = steps +
+      (delays.length ? `. Average wait for the voice: ${average.toFixed(1)}s.` : "");
+  }
+}
+
+async function startCall() {
+  const id = $("mic").value;
+  stream = await navigator.mediaDevices.getUserMedia({ audio: {
+    echoCancellation: true, noiseSuppression: true, autoGainControl: true,
+    ...(id && { deviceId: { exact: id } }) } });
+  ctx = new AudioContext({ sampleRate: RATE });
+  // This small program runs on the browser's audio thread and passes frames back.
+  const code = `registerProcessor("frames", class extends AudioWorkletProcessor {
+    constructor() { super(); this.data = new Float32Array(${FRAME}); this.n = 0; }
+    process([input]) {
+      for (const v of input[0] || []) {
+        this.data[this.n++] = v;
+        if (this.n === ${FRAME}) { this.port.postMessage(this.data.slice()); this.n = 0; }
+      }
+      return true;
+    }
+  });`;
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([code], { type: "text/javascript" })));
+  const node = new AudioWorkletNode(ctx, "frames");
+  node.port.onmessage = e => onFrame(e.data);
+  ctx.createMediaStreamSource(stream).connect(node);
+  node.connect(ctx.destination);                          // silent, keeps it running
+  const mics = (await navigator.mediaDevices.enumerateDevices())
+    .filter(d => d.kind === "audioinput" && d.label && d.deviceId !== "default");
+  $("mic").replaceChildren(new Option("Default mic", ""), ...mics.map(d => new Option(d.label, d.deviceId)));
+  $("mic").value = id;
+}
+
+function endCall() {
+  interrupt();
+  stream?.getTracks().forEach(t => t.stop());
+  ctx?.close();
+  preroll = []; speech = []; loud = 0;
+  setState("idle", "Call ended.");
+  $("orb").style.transform = "";
+}
+
+$("call").onclick = async () => {
+  if (state !== "idle") {
+    endCall();
+  } else {
+    try { await startCall(); listen(); }
+    catch (error) { $("state").textContent = "Microphone problem: " + error.message; return; }
+  }
+  $("call").classList.toggle("on", state !== "idle");
+  $("call").textContent = state === "idle" ? "Start call" : "End call";
+};
+$("mic").onchange = () => { if (state !== "idle") $("state").textContent = "End the call and start again to change mic."; };
+$("reset").onclick = async () => {
+  interrupt();
+  if (state !== "idle") listen();
+  await fetch("/api/reset", { method: "POST", headers: { "Content-Type": "audio/wav" } });
+  $("chat").replaceChildren();
+};
+loadAppointments();
+</script>
+</body>
+</html>

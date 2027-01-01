@@ -1,0 +1,7 @@
+# Ignore everything, then allow only what the app needs.
+# This keeps your database, recordings and any key file out of the image.
+*
+!*.py
+!*.html
+!requirements.txt
+!clinic_info.txt

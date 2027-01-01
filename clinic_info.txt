@@ -1,0 +1,6 @@
+Clinic name: VaaniDesk Demo Clinic (fictional).
+Address: 12 Example Road, Ahmedabad.
+Consultation fee: 500 rupees. Teeth cleaning: from 1200 rupees. Filling: from 1500 rupees.
+Payment: cash, UPI and cards.
+Parking: free two-wheeler parking.
+Emergency: for severe pain, swelling or bleeding, visit a hospital without waiting for an appointment.

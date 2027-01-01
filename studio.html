@@ -1,0 +1,418 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VaaniDesk Studio</title>
+<style>
+  :root { --ink:#e8f1ee; --mute:#93aca3; --bg:#0d1714; --card:#152420; --line:#27403a; --accent:#2fbf93; --stop:#e2645a; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:16px/1.5 system-ui, "Nirmala UI", sans-serif; background:var(--bg); color:var(--ink); }
+  header, main { max-width:1040px; margin:0 auto; padding:20px; }
+  h1 { margin:0; font-size:26px; color:var(--accent); }
+  h2 { margin:0 0 12px; font-size:16px; }
+  main { display:grid; grid-template-columns:3fr 2fr; gap:20px; padding-top:0; }
+  @media (max-width:760px) { main { grid-template-columns:1fr; } }
+  section { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:18px; }
+  #orb { width:110px; height:110px; margin:8px auto; border-radius:50%; background:var(--line); transition:transform .08s, background .2s; }
+  .listening #orb, .hearing #orb { background:var(--accent); }
+  .thinking #orb { background:#d9a441; }
+  .speaking #orb { background:#5b8def; }
+  #state { text-align:center; margin:0 0 12px; color:var(--mute); min-height:24px; }
+  #chat { height:300px; overflow-y:auto; display:flex; flex-direction:column; gap:10px; }
+  .msg { max-width:85%; padding:9px 14px; border-radius:14px; background:#1f332d; align-self:flex-start; }
+  .msg.you { align-self:flex-end; background:var(--accent); color:#06211a; }
+  .controls { display:flex; flex-wrap:wrap; gap:10px; margin-top:14px; }
+  button, select { font:inherit; border:1px solid var(--line); border-radius:999px; padding:10px 18px; background:transparent; color:var(--ink); }
+  select option { color:#000; }
+  button { cursor:pointer; }
+  #call { flex:1; background:var(--accent); border:0; color:#06211a; font-weight:600; }
+  #call.on { background:var(--stop); }
+  label { display:block; margin-top:10px; font-size:13px; color:var(--mute); }
+  input[type=range] { width:100%; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { text-align:left; padding:7px 5px; border-bottom:1px solid var(--line); vertical-align:top; }
+  #stats { font-size:13px; color:var(--mute); }
+  nav { display:flex; gap:8px; margin-top:12px; }
+  nav button[aria-current=true] { background:var(--accent); color:#06211a; border-color:var(--accent); }
+  .page { max-width:1040px; margin:0 auto 20px; }
+  [hidden] { display:none !important; }
+  input:not([type=range]), textarea { width:100%; font:inherit; padding:9px 12px; border-radius:10px; border:1px solid var(--line); background:var(--bg); color:var(--ink); }
+  details { border-top:1px solid var(--line); padding:10px 0; }
+  summary { cursor:pointer; }
+</style>
+</head>
+<body>
+<header><h1>VaaniDesk Studio</h1><div>Create a voice receptionist and call it. Use earphones.</div>
+  <nav><button data-tab="build">Agents</button><button data-tab="calls">Call</button><button data-tab="history">History</button></nav>
+</header>
+<section class="page" id="build">
+  <h2>Create or edit an agent</h2>
+  <label for="pick">Start from</label><select id="pick"></select>
+  <form id="form">
+    <label for="name">Agent name</label><input id="name" required maxlength="60">
+    <label for="business">Business name</label><input id="business" required maxlength="100">
+    <label for="greeting">First sentence the agent says</label><input id="greeting" required maxlength="300">
+    <label for="instructions">How it should behave</label><textarea id="instructions" rows="3" maxlength="1500"></textarea>
+    <label for="facts">Business facts (prices, address, parking)</label><textarea id="facts" rows="4" maxlength="1500"></textarea>
+    <div class="controls"><button>Save agent</button><span id="saved" role="status"></span></div>
+  </form>
+  <h2 style="margin-top:24px">Business documents</h2>
+  <label for="file">Upload a PDF or text file. The agent answers from it.</label>
+  <input id="file" type="file" accept=".pdf,.txt,.md">
+  <p id="uploaded" role="status"></p>
+  <table id="docs"></table>
+</section>
+<section class="page" id="history" hidden>
+  <h2>By agent</h2><p id="summary"></p><table id="byAgent"></table>
+  <h2 style="margin-top:20px">Slowest reply per call (top 5)</h2><table id="slowest"></table>
+  <h2 style="margin-top:20px">Call history</h2><div id="list"></div>
+</section>
+<main id="calls" hidden>
+  <section id="phone">
+    <div id="orb"></div>
+    <p id="state" role="status">Press "Start call".</p>
+    <div id="chat" aria-live="polite"></div>
+    <div class="controls">
+      <button id="call">Start call</button>
+      <select id="agent" aria-label="Agent to call"></select>
+      <select id="mic" aria-label="Microphone"><option value="">Default mic</option></select>
+    </div>
+    <label for="sens">Noise threshold (move right if noise triggers it, left if it misses you)</label>
+    <input id="sens" type="range" min="5" max="80" value="15">
+  </section>
+  <section>
+    <h2>Appointments</h2>
+    <table><thead><tr><th>Name</th><th>Phone</th><th>When</th></tr></thead><tbody id="rows"></tbody></table>
+    <h2 style="margin-top:20px">Speed</h2>
+    <div id="stats">No turns yet.</div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const RATE = 16000, FRAME = 512;          // one frame is 32 ms
+let ctx, stream, state = "idle", floor = 0.005;
+let preroll = [], speech = [], loud = 0, quiet = 0, voiced = 0;
+let queue = [], player = null, request = null, serverDone = true, endedAt = 0;
+const delays = [];
+
+function setState(next, label) {
+  state = next;
+  $("phone").className = next;
+  $("state").textContent = label;
+}
+const listen = () => setState("listening", "Listening. Just speak.");
+
+function say(text, who) {
+  const div = document.createElement("div");
+  div.className = "msg " + who;
+  div.textContent = text;
+  $("chat").append(div);
+  $("chat").scrollTop = $("chat").scrollHeight;
+}
+
+async function loadAppointments() {
+  const list = await (await fetch("/api/appointments")).json();
+  $("rows").replaceChildren(...list.map(a => {
+    const tr = document.createElement("tr");
+    for (const value of [a.name, a.phone, a.day + " " + a.time]) {
+      const td = document.createElement("td"); td.textContent = value; tr.append(td);
+    }
+    return tr;
+  }));
+}
+
+// Voice activity detection: decide from the loudness when speech starts and ends.
+function onFrame(frame) {
+  if (state === "idle") return;
+  const level = Math.sqrt(frame.reduce((sum, v) => sum + v * v, 0) / frame.length);
+  $("orb").style.transform = `scale(${1 + Math.min(level * 4, 0.35)})`;
+  if (state === "thinking") return;
+  const base = Math.max($("sens").value / 1000, floor * 3);
+  const speaking = state === "speaking";
+  const isVoice = level > (speaking ? base * 2 : base);  // harder to interrupt
+
+  if (state === "hearing") {
+    speech.push(frame);
+    if (isVoice) { quiet = 0; voiced++; } else quiet++;
+    if (quiet > 28 || speech.length > 620) finish();      // 0.9 s silence or 20 s
+    return;
+  }
+  preroll.push(frame);
+  if (preroll.length > 14) preroll.shift();               // keep the first syllable
+  loud = isVoice ? loud + 1 : 0;
+  if (!isVoice && !speaking) floor = floor * 0.95 + level * 0.05;
+  if (loud >= (speaking ? 8 : 4)) {
+    if (speaking || !serverDone) interrupt();
+    speech = preroll; preroll = []; voiced = loud; quiet = 0; loud = 0;
+    setState("hearing", "I can hear you...");
+  }
+}
+
+function finish() {
+  const frames = speech; speech = [];
+  if (voiced < 8) return listen();                        // a click or cough
+  endedAt = performance.now();
+  send(toWav(frames));
+}
+
+function toWav(frames) {
+  const samples = frames.flatMap(f => Array.from(f));
+  const view = new DataView(new ArrayBuffer(44 + samples.length * 2));
+  const text = (at, s) => [...s].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)));
+  text(0, "RIFF"); view.setUint32(4, 36 + samples.length * 2, true); text(8, "WAVEfmt ");
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, RATE, true); view.setUint32(28, RATE * 2, true);
+  view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  text(36, "data"); view.setUint32(40, samples.length * 2, true);
+  samples.forEach((v, i) => view.setInt16(44 + i * 2, Math.max(-1, Math.min(1, v)) * 32767, true));
+  return view.buffer;
+}
+
+function interrupt() {
+  if (request) request.abort();
+  queue = [];
+  if (player) { player.onended = null; player.pause(); player = null; }
+  serverDone = true;
+}
+
+function playNext() {
+  if (player || state === "idle") return;
+  if (!queue.length) { if (serverDone && state === "speaking") listen(); return; }
+  if (state === "hearing") return;
+  player = new Audio("data:audio/mpeg;base64," + queue.shift());
+  player.onended = () => { player = null; playNext(); };
+  setState("speaking", "Speaking. Talk to interrupt.");
+  if (endedAt) { delays.push((performance.now() - endedAt) / 1000); endedAt = 0; }
+  player.play().catch(() => { player = null; listen(); });
+}
+
+async function send(wav) {
+  const mine = request = new AbortController();
+  serverDone = false;
+  setState("thinking", "Thinking...");
+  try {
+    const res = await fetch("/api/stream", { method: "POST",
+      headers: { "Content-Type": "audio/wav" }, body: wav, signal: mine.signal });
+    if (!res.ok) throw new Error("Server said " + res.status);
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const lines = (buffer + value).split("\n");
+      buffer = lines.pop();
+      for (const line of lines) handle(JSON.parse(line));
+    }
+  } catch (error) {
+    if (error.name !== "AbortError") say("Error: " + error.message, "agent");
+  }
+  if (mine !== request) return;                           // a newer turn took over
+  serverDone = true;
+  if (state === "thinking") listen(); else playNext();
+  loadAppointments();
+}
+
+function handle(event) {
+  if (event.type === "you") say(event.text, "you");
+  if (event.type === "agent") {
+    say(event.text, "agent");
+    loadAppointments();
+  }
+  if (event.type === "audio") { queue.push(event.data); playNext(); }
+  if (event.type === "error") say("Error: " + event.text, "agent");
+  if (event.type === "done") {
+    const steps = Object.entries(event.timings).map(([k, v]) => `${k} ${v.toFixed(2)}s`).join(" | ");
+    const average = delays.reduce((a, b) => a + b, 0) / (delays.length || 1);
+    $("stats").textContent = steps +
+      (delays.length ? `. Average wait for the voice: ${average.toFixed(1)}s.` : "");
+  }
+}
+
+async function startCall() {
+  const id = $("mic").value;
+  stream = await navigator.mediaDevices.getUserMedia({ audio: {
+    echoCancellation: true, noiseSuppression: true, autoGainControl: true,
+    ...(id && { deviceId: { exact: id } }) } });
+  ctx = new AudioContext({ sampleRate: RATE });
+  // This small program runs on the browser's audio thread and passes frames back.
+  const code = `registerProcessor("frames", class extends AudioWorkletProcessor {
+    constructor() { super(); this.data = new Float32Array(${FRAME}); this.n = 0; }
+    process([input]) {
+      for (const v of input[0] || []) {
+        this.data[this.n++] = v;
+        if (this.n === ${FRAME}) { this.port.postMessage(this.data.slice()); this.n = 0; }
+      }
+      return true;
+    }
+  });`;
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([code], { type: "text/javascript" })));
+  const node = new AudioWorkletNode(ctx, "frames");
+  node.port.onmessage = e => onFrame(e.data);
+  ctx.createMediaStreamSource(stream).connect(node);
+  node.connect(ctx.destination);                          // silent, keeps it running
+  const mics = (await navigator.mediaDevices.enumerateDevices())
+    .filter(d => d.kind === "audioinput" && d.label && d.deviceId !== "default");
+  $("mic").replaceChildren(new Option("Default mic", ""), ...mics.map(d => new Option(d.label, d.deviceId)));
+  $("mic").value = id;
+}
+
+function endCall() {
+  interrupt();
+  stream?.getTracks().forEach(t => t.stop());
+  ctx?.close();
+  preroll = []; speech = []; loud = 0;
+  setState("idle", "Call ended.");
+  $("orb").style.transform = "";
+}
+
+// Asked once, when a call that really started is ended by the caller.
+async function summarise() {
+  $("state").textContent = "Call ended. Writing the summary...";
+  try {
+    await postJson("/api/end", {});
+    if (state === "idle") $("state").textContent = "Call ended.";
+  } catch (error) {
+    if (state === "idle") $("state").textContent = "Call ended. No summary: " + error.message;
+  }
+  if (!$("history").hidden) loadHistory();
+}
+
+$("call").onclick = async () => {
+  if (state !== "idle") {
+    endCall();
+    summarise();
+  } else {
+    try { await startCall(); await greet(); }
+    catch (error) { endCall(); $("state").textContent = "Could not start: " + error.message; return; }
+  }
+  $("call").classList.toggle("on", state !== "idle");
+  $("call").textContent = state === "idle" ? "Start call" : "End call";
+  $("agent").disabled = state !== "idle";
+};
+$("mic").onchange = () => { if (state !== "idle") $("state").textContent = "End the call and start again to change mic."; };
+async function postJson(url, data) {
+  const res = await fetch(url, { method: "POST",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
+  const reply = await res.json();
+  if (!res.ok) throw new Error(reply.error);
+  return reply;
+}
+
+async function greet() {
+  setState("thinking", "Connecting...");
+  const data = await postJson("/api/call", { id: $("agent").value });
+  $("chat").replaceChildren();
+  say(data.greeting, "agent");
+  serverDone = true; queue = [data.audio]; endedAt = 0;
+  setState("speaking", "Speaking. Talk to interrupt.");
+  playNext();
+  loadAppointments();
+}
+
+const FIELDS = ["name", "business", "greeting", "instructions", "facts"];
+let agents = [];
+async function documents(name, body) {
+  const url = `/api/documents?agent=${$("pick").value}` + (name ? `&name=${encodeURIComponent(name)}` : "");
+  const res = await fetch(url, body === undefined ? {} :
+    { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error);
+  return data;
+}
+
+async function loadDocuments() {
+  const list = $("pick").value ? await documents() : [];
+  $("docs").replaceChildren(...list.map(d => {
+    const tr = document.createElement("tr");
+    const remove = document.createElement("button");
+    remove.textContent = "Remove";
+    remove.onclick = async () => { await documents(d.source, ""); loadDocuments(); };
+    for (const value of [d.source, d.passages + " passages", remove]) {
+      const td = document.createElement("td"); td.append(value); tr.append(td);
+    }
+    return tr;
+  }));
+}
+
+$("file").onchange = async () => {
+  const file = $("file").files[0];
+  if (!file) return;
+  if (!$("pick").value) { $("uploaded").textContent = "Save the agent first."; $("file").value = ""; return; }
+  $("uploaded").textContent = "Reading the file...";
+  try {
+    const done = await documents(file.name, file);
+    $("uploaded").textContent = `Added ${done.source}: ${done.passages} passages.`;
+    loadDocuments();
+  } catch (error) { $("uploaded").textContent = error.message; }
+  $("file").value = "";
+};
+
+function fill(agent) { for (const f of FIELDS) $(f).value = agent ? agent[f] : ""; }
+
+async function loadAgents(chosen) {
+  agents = await (await fetch("/api/agents")).json();
+  const options = () => agents.map(a => new Option(`${a.name}: ${a.business}`, a.id));
+  $("pick").replaceChildren(new Option("New agent", ""), ...options());
+  $("agent").replaceChildren(...options());
+  const id = chosen || agents[0].id;
+  $("pick").value = $("agent").value = id;
+  fill(agents.find(a => a.id === id));
+  loadDocuments();
+}
+$("pick").onchange = () => { fill(agents.find(a => a.id === $("pick").value)); $("saved").textContent = ""; $("uploaded").textContent = ""; loadDocuments(); };
+$("form").onsubmit = async event => {
+  event.preventDefault();
+  const data = { id: $("pick").value };
+  for (const f of FIELDS) data[f] = $(f).value;
+  try {
+    const agent = await postJson("/api/agents", data);
+    await loadAgents(agent.id);
+    $("saved").textContent = "Saved. Open Call to try it.";
+  } catch (error) { $("saved").textContent = error.message; }
+};
+
+async function loadHistory() {
+  const calls = await (await fetch("/api/calls")).json();
+  const times = calls.flatMap(c => c.turns).map(t => t.seconds).filter(Boolean);
+  const average = times.reduce((a, b) => a + b, 0) / (times.length || 1);
+  const booked = calls.filter(c => c.outcome === "Booked").length;
+  $("summary").textContent = `${calls.length} calls, ${booked} with a booking, ` +
+    `average reply time ${average.toFixed(1)}s.`;
+  const el = (tag, text) => { const e = document.createElement(tag); e.textContent = text; return e; };
+  const stats = await (await fetch("/api/analytics")).json();
+  table("byAgent", ["Agent", "Calls", "Booked", "Turns", "Avg seconds"], stats.by_agent);
+  table("slowest", ["Call", "Caller said", "Seconds"], stats.slowest);
+  $("list").replaceChildren(...calls.map(c => {
+    const box = document.createElement("details");
+    const s = c.summary;
+    box.append(el("summary", `${c.started} | ${c.agent} | ${c.turns.length} turns | ${c.outcome}` +
+      (s?.follow_up_needed ? " | Call back" : "")));
+    if (s) box.append(el("p", `Summary: ${s.summary} (${s.intent}${s.caller_name ? ", " + s.caller_name : ""})`));
+    if (s?.follow_up_needed) box.append(el("p", "Why call back: " + s.follow_up_reason));
+    for (const t of c.turns) box.append(el("p", "Caller: " + t.you), el("p", "Agent: " + t.agent));
+    return box;
+  }));
+}
+
+function table(id, headings, rows) {
+  const line = (tag, values) => {
+    const tr = document.createElement("tr");
+    for (const v of values) { const c = document.createElement(tag); c.textContent = v ?? "-"; tr.append(c); }
+    return tr;
+  };
+  $(id).replaceChildren(line("th", headings), ...rows.map(r => line("td", Object.values(r))));
+}
+
+function show(tab) {
+  if (tab !== "calls" && state !== "idle") $("call").click();   // leaving ends the call
+  for (const id of ["build", "calls", "history"]) $(id).hidden = id !== tab;
+  document.querySelectorAll("nav button").forEach(b => b.setAttribute("aria-current", b.dataset.tab === tab));
+  if (tab === "history") loadHistory();
+}
+document.querySelectorAll("nav button").forEach(b => b.onclick = () => show(b.dataset.tab));
+show("build");
+loadAgents();
+</script>
+</body>
+</html>

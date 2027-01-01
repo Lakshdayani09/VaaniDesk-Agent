@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VaaniDesk</title>
+<style>
+  :root { --ink:#14231f; --mute:#5d6f69; --bg:#f3f6f4; --card:#fff; --line:#dde5e1; --accent:#0f6e56; --stop:#b3362b; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:16px/1.5 system-ui, "Nirmala UI", sans-serif; background:var(--bg); color:var(--ink); }
+  header, main { max-width:980px; margin:0 auto; padding:20px; }
+  h1 { margin:0; font-size:28px; color:var(--accent); }
+  h2 { margin:0 0 12px; font-size:17px; }
+  p.sub { margin:0; color:var(--mute); }
+  main { display:grid; grid-template-columns:3fr 2fr; gap:20px; padding-top:0; }
+  @media (max-width:760px) { main { grid-template-columns:1fr; } }
+  section { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:18px; }
+  #chat { height:420px; overflow-y:auto; display:flex; flex-direction:column; gap:10px; }
+  .msg { max-width:85%; padding:10px 14px; border-radius:14px; background:#eef2f0; align-self:flex-start; }
+  .msg.you { align-self:flex-end; background:var(--accent); color:#fff; }
+  .msg small { display:block; margin-top:4px; color:var(--mute); font-size:12px; }
+  .controls { display:flex; gap:10px; margin-top:14px; }
+  button { font:inherit; border:0; border-radius:999px; padding:12px 20px; cursor:pointer; }
+  #talk { flex:1; background:var(--accent); color:#fff; font-weight:600; }
+  #talk.on { background:var(--stop); }
+  #talk:disabled { opacity:.5; cursor:wait; }
+  #reset { background:#e6ece9; color:var(--ink); }
+  .mic { margin:12px 0 0; font-size:14px; }
+  select { font:inherit; max-width:100%; }
+  audio { display:block; width:100%; margin-top:6px; }
+  #status { min-height:24px; margin:8px 0 0; color:var(--mute); font-size:14px; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { text-align:left; padding:8px 6px; border-bottom:1px solid var(--line); vertical-align:top; }
+</style>
+</head>
+<body>
+<header>
+  <h1>VaaniDesk</h1>
+  <p class="sub">Voice receptionist for a demo clinic. Speak in English or Hindi.</p>
+</header>
+<main>
+  <section>
+    <h2>Conversation</h2>
+    <div id="chat" aria-live="polite"></div>
+    <p class="mic"><label for="mic">Microphone</label> <select id="mic"><option value="">Default</option></select></p>
+    <div class="controls">
+      <button id="talk">Start talking</button>
+      <button id="reset">New call</button>
+    </div>
+    <p id="status" role="status"></p>
+    <div id="check" hidden><small id="level"></small><audio id="heard" controls></audio></div>
+  </section>
+  <section>
+    <h2>Appointments</h2>
+    <table>
+      <thead><tr><th>Name</th><th>Phone</th><th>When</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let recorder = null, player = null, heard = null, ready = null;
+
+function say(text, who, note) {
+  const div = document.createElement("div");
+  div.className = "msg " + who;
+  div.textContent = text;
+  if (note) { const s = document.createElement("small"); s.textContent = note; div.append(s); }
+  $("chat").append(div);
+  $("chat").scrollTop = $("chat").scrollHeight;
+}
+
+async function loadAppointments() {
+  const list = await (await fetch("/api/appointments")).json();
+  $("rows").replaceChildren(...list.map(a => {
+    const tr = document.createElement("tr");
+    for (const value of [a.name, a.phone, a.day + " " + a.time]) {
+      const td = document.createElement("td"); td.textContent = value; tr.append(td);
+    }
+    return tr;
+  }));
+}
+
+// Gemini accepts WAV, so convert the browser's recording to 16 kHz mono WAV.
+async function toWav(blob) {
+  const ctx = new AudioContext();
+  const decoded = await ctx.decodeAudioData(await blob.arrayBuffer());
+  ctx.close();
+  const off = new OfflineAudioContext(1, Math.ceil(decoded.duration * 16000), 16000);
+  const source = off.createBufferSource();
+  source.buffer = decoded; source.connect(off.destination); source.start();
+  const samples = (await off.startRendering()).getChannelData(0);
+  let peak = 0;
+  for (const v of samples) peak = Math.max(peak, Math.abs(v));
+  // Show what the microphone really captured, before any boost.
+  $("level").textContent = `Last recording: peak volume ${Math.round(peak * 100)}%`;
+  $("check").hidden = false;
+  const gain = peak < 0.3 ? Math.min(10, 0.5 / peak) : 1;  // lift quiet speech
+  const view = new DataView(new ArrayBuffer(44 + samples.length * 2));
+  const text = (at, s) => [...s].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)));
+  text(0, "RIFF"); view.setUint32(4, 36 + samples.length * 2, true); text(8, "WAVEfmt ");
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, 16000, true); view.setUint32(28, 32000, true);
+  view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  text(36, "data"); view.setUint32(40, samples.length * 2, true);
+  samples.forEach((v, i) => view.setInt16(44 + i * 2, Math.max(-1, Math.min(1, v * gain)) * 32767, true));
+  if (heard) URL.revokeObjectURL(heard);
+  heard = URL.createObjectURL(new Blob([view.buffer], { type: "audio/wav" }));
+  $("heard").src = heard;
+  if (peak < 0.03) throw new Error("almost silent. Choose another microphone.");
+  return view.buffer;
+}
+
+async function listMics() {
+  const chosen = $("mic").value;
+  const mics = (await navigator.mediaDevices.enumerateDevices())
+    .filter(d => d.kind === "audioinput" && d.label && d.deviceId !== "default");
+  if (!mics.length) return;  // names appear only after microphone permission
+  $("mic").replaceChildren(new Option("Default", ""), ...mics.map(d => new Option(d.label, d.deviceId)));
+  $("mic").value = mics.some(d => d.deviceId === chosen) ? chosen : "";
+}
+navigator.mediaDevices.ondevicechange = listMics;
+
+async function post(url, body) {
+  const res = await fetch(url, { method: "POST", headers: { "Content-Type": "audio/wav" }, body });
+  return res.json();
+}
+
+async function send(blob) {
+  $("status").textContent = "Thinking...";
+  try {
+    const data = await post("/api/turn", await toWav(blob));
+    if (data.error) { $("status").textContent = data.error; return; }
+    const t = Object.entries(data.timings).map(([k, v]) => `${k} ${v.toFixed(2)}s`).join(" | ");
+    say(data.you, "you");
+    say(data.agent, "agent", t);
+    $("status").textContent = data.warning || "";
+    if (data.audio) {
+      player = new Audio("data:audio/mpeg;base64," + data.audio);
+      player.play().catch(() => $("status").textContent = "The browser blocked audio playback.");
+    }
+  } catch (error) {
+    $("status").textContent = "Something went wrong: " + error.message;
+  } finally {
+    $("talk").disabled = $("reset").disabled = false;
+    loadAppointments();
+  }
+}
+
+$("talk").onclick = async () => {
+  if (recorder) {
+    $("talk").disabled = true;
+    recorder.stop();
+    return;
+  }
+  if (player) player.pause();
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: $("mic").value ? { deviceId: { exact: $("mic").value } } : true }); }
+  catch { $("status").textContent = "Allow microphone access in your browser."; return; }
+  listMics();
+  const chunks = [];
+  recorder = new MediaRecorder(stream);
+  recorder.ondataavailable = e => chunks.push(e.data);
+  recorder.onstop = () => {
+    clearTimeout(ready);
+    stream.getTracks().forEach(track => track.stop());
+    recorder = null;
+    $("talk").classList.remove("on");
+    $("talk").textContent = "Start talking";
+    send(new Blob(chunks));
+  };
+  recorder.start();
+  $("talk").classList.add("on");
+  $("talk").textContent = "Stop and send";
+  $("reset").disabled = true;
+  // Bluetooth earbuds need a moment to switch their microphone on.
+  $("status").textContent = "Wait...";
+  ready = setTimeout(() => $("status").textContent = "Speak now.", 1000);
+};
+
+$("reset").onclick = async () => {
+  await post("/api/reset", "");
+  $("chat").replaceChildren();
+  $("status").textContent = "New call started.";
+};
+
+loadAppointments();
+listMics();
+</script>
+</body>
+</html>

@@ -1,0 +1,18 @@
+﻿.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+.env.*
+*.log
+
+# Private data
+*.db
+*.wav
+*.mp3
+*.mp4
+appointments*.json
+calls.json
+agents.json
+eval_results.json

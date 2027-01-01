@@ -1,0 +1,15 @@
+services:
+  vaanidesk:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"   # reachable from this computer only
+    environment:
+      GEMINI_API_KEY: ${GEMINI_API_KEY:?set GEMINI_API_KEY first}
+      APP_PASSWORD: ${APP_PASSWORD:?set APP_PASSWORD first}
+      DAILY_LIMIT: ${DAILY_LIMIT:-200}
+    volumes:
+      - data:/data              # calls and bookings survive restarts
+    restart: unless-stopped
+
+volumes:
+  data:

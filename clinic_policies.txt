@@ -1,0 +1,15 @@
+Demo Dental Clinic: patient information (sample data)
+
+Cancellation: Please cancel at least 4 hours before your appointment. A late cancellation costs 200 rupees.
+
+Insurance: We do not accept insurance directly. We give a stamped bill that you can submit to your insurer.
+
+Payment: We accept cash, UPI and debit cards. Credit cards are not accepted.
+
+After a tooth extraction: Do not rinse or spit for 24 hours. Eat soft, cold food. Do not use a straw. If bleeding continues for more than an hour, call the clinic.
+
+Children: Our children's dentist, Dr. Mehta, is available on Tuesday and Thursday from 10 AM to 1 PM.
+
+Root canal: A root canal starts at 4500 rupees and usually needs two visits. A crown is charged separately from 3000 rupees.
+
+Parking: Free two-wheeler parking is available behind the building. There is no car parking.
